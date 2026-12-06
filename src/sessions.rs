@@ -304,27 +304,32 @@ fn names_game(player: &Path, game_dir: &Path) -> bool {
     String::from_utf8_lossy(&head).contains(&needle)
 }
 
-/// Gzips `src` into `dest`, streaming through a temporary file that is
-/// renamed into place.
+/// Gzips `src` into `dest`, streaming through a unique sibling temporary file
+/// that is synced and renamed into place.
 fn archive(src: &Path, dest: &Path) -> Result<()> {
     let mut input = fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
-    let tmp = dest.with_extension("gz.tmp");
-    let result = (|| -> Result<()> {
-        let out = fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let dir = paths::parent_dir(dest)?;
+    let dir_fd = paths::open_dir(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create temp file in {}", dir.display()))?;
+    {
         let mut gz = flate2::write::GzEncoder::new(
-            std::io::BufWriter::new(out),
+            std::io::BufWriter::new(tmp.as_file_mut()),
             flate2::Compression::fast(),
         );
         std::io::copy(&mut input, &mut gz).context("compress log")?;
         let mut buf = gz.finish().context("compress log")?;
         buf.flush().context("write log")?;
-        buf.get_ref().sync_all().context("sync log")?;
-        fs::rename(&tmp, dest).with_context(|| format!("rename to {}", dest.display()))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
     }
-    result
+    tmp.as_file()
+        .set_permissions(paths::default_file_permissions())
+        .context("chmod log")?;
+    tmp.as_file().sync_all().context("sync log")?;
+    tmp.persist(dest)
+        .map_err(|e| e.error)
+        .with_context(|| format!("rename to {}", dest.display()))?;
+    paths::sync_dir_fd(&dir_fd, dir)?;
+    Ok(())
 }
 
 fn prune_locked(inst: &Instance, keep: usize) -> Result<()> {

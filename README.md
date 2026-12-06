@@ -345,6 +345,9 @@ make run ARGS="gui"   # run a debug build
 make test             # unit and integration tests
 make lint             # clippy with warnings as errors
 make fmt              # rustfmt
+make fmt-check        # check rustfmt without writing
+make vuln             # check Cargo.lock against RustSec advisories
+make ci               # format check, lint, tests and advisory check
 make build            # release build
 make gui-shot         # headless GUI render to target/gui.png and target/gui.txt (add ARGS="--keys 'jj<Down><C-f>'" to type keys)
 make clean            # remove build output

@@ -180,10 +180,12 @@ pub fn describe(
 /// Writes an `.orbispack`. Returns warnings about anything left out.
 pub fn export(paths: &Paths, inst: &Instance, opts: &ExportOptions) -> Result<Vec<String>> {
     let (pack, warnings) = describe(paths, inst, opts)?;
-    let tmp = opts.out.with_extension("orbispack.tmp");
-    let result = (|| -> Result<()> {
-        let file = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut zip = zip::ZipWriter::new(io::BufWriter::new(file));
+    let dir = paths::parent_dir(&opts.out)?;
+    let dir_fd = paths::ensure_dir(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create temp file in {}", dir.display()))?;
+    {
+        let mut zip = zip::ZipWriter::new(io::BufWriter::new(tmp.as_file_mut()));
         let opts_zip = zip::write::SimpleFileOptions::default();
         let text = toml::to_string_pretty(&pack).context("serialize pack.toml")?;
         zip.start_file("pack.toml", opts_zip)
@@ -205,21 +207,25 @@ pub fn export(paths: &Paths, inst: &Instance, opts: &ExportOptions) -> Result<Ve
                 add_file(&mut zip, &src, &prefix)?;
             }
         }
-        zip.finish().context("finish modpack")?;
-        Ok(())
-    })();
-    if let Err(e) = result {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+        let mut buf = zip.finish().context("finish modpack")?;
+        buf.flush().context("write modpack")?;
     }
-    fs::rename(&tmp, &opts.out)
+    tmp.as_file()
+        .set_permissions(paths::default_file_permissions())
+        .with_context(|| format!("chmod {}", opts.out.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync {}", opts.out.display()))?;
+    tmp.persist(&opts.out)
+        .map_err(|e| e.error)
         .with_context(|| format!("move modpack to {}", opts.out.display()))?;
+    paths::sync_dir_fd(&dir_fd, dir)?;
     Ok(warnings)
 }
 
-type Zip = zip::ZipWriter<io::BufWriter<File>>;
+type Zip<'a> = zip::ZipWriter<io::BufWriter<&'a mut File>>;
 
-fn add_file(zip: &mut Zip, src: &Path, name: &str) -> Result<()> {
+fn add_file(zip: &mut Zip<'_>, src: &Path, name: &str) -> Result<()> {
     zip.start_file(name, zip::write::SimpleFileOptions::default())
         .with_context(|| format!("add {name}"))?;
     let mut f = File::open(src).with_context(|| format!("open {}", src.display()))?;
@@ -227,7 +233,7 @@ fn add_file(zip: &mut Zip, src: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn add_dir(zip: &mut Zip, dir: &Path, prefix: &str) -> Result<()> {
+fn add_dir(zip: &mut Zip<'_>, dir: &Path, prefix: &str) -> Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }

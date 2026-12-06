@@ -17,7 +17,7 @@ use serde::Deserialize;
 use crate::cancel::Cancel;
 use crate::download;
 use crate::metadata::DownloadHash;
-use crate::paths::Paths;
+use crate::paths::{self, Paths};
 
 /// Where the latest release is described.
 pub const LATEST_URL: &str = "https://api.github.com/repos/grunclepug/orbis/releases/latest";
@@ -91,12 +91,15 @@ pub fn latest(paths: &Paths, url: &str, cancel: &Cancel) -> Result<Release> {
     }
     // curl saves the new ETag before the body arrives, so it goes to a
     // scratch copy that replaces the real one only once its answer is in.
-    let pending = dir.join("latest.etag.new");
-    let _ = fs::remove_file(&pending);
+    let dir_fd = paths::ensure_dir(&dir)?;
+    let mut pending = stage_file(&dir, "latest.etag")
+        .with_context(|| format!("create temp file in {}", dir.display()))?;
     if etag.is_file() {
-        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        fs::copy(&etag, &pending).with_context(|| format!("copy {}", etag.display()))?;
+        let mut src = fs::File::open(&etag).with_context(|| format!("open {}", etag.display()))?;
+        std::io::copy(&mut src, pending.as_file_mut())
+            .with_context(|| format!("copy {}", etag.display()))?;
     }
+    let pending = pending.into_temp_path();
     let result = (|| -> Result<Release> {
         download::fetch(
             &[url.to_owned()],
@@ -109,44 +112,30 @@ pub fn latest(paths: &Paths, url: &str, cancel: &Cancel) -> Result<Release> {
         let text = fs::read_to_string(&json).with_context(|| format!("read {}", json.display()))?;
         serde_json::from_str(&text).context("read the latest release")
     })();
-    match &result {
-        Ok(_) if pending.is_file() => {
-            fs::rename(&pending, &etag).with_context(|| format!("save {}", etag.display()))?;
-        }
-        Ok(_) => {}
-        Err(_) => {
-            let _ = fs::remove_file(&pending);
-        }
+    if result.is_ok() && pending.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+        fs::File::open(&pending)
+            .and_then(|f| f.sync_all())
+            .with_context(|| format!("sync {}", etag.display()))?;
+        pending
+            .persist(&etag)
+            .map_err(|e| e.error)
+            .with_context(|| format!("save {}", etag.display()))?;
+        paths::sync_dir_fd(&dir_fd, &dir)?;
     }
     result
 }
 
 /// A file in `dir` that didn't exist before, opened for writing: never an
 /// existing file or a link someone left there.
-fn create_unique(dir: &Path, stem: &str) -> std::io::Result<(PathBuf, fs::File)> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let mut attempt = 0u32;
-    loop {
-        let path = dir.join(format!(".{stem}-{}-{nanos}-{attempt}", std::process::id()));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(f) => return Ok((path, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
+fn stage_file(dir: &Path, stem: &str) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(&format!(".{stem}-"))
+        .tempfile_in(dir)
 }
 
 /// Why orbis can't replace the binary at `exe` itself, if it can't.
 pub fn blocker(exe: &Path) -> Option<String> {
-    let dir = exe.parent()?;
+    let dir = paths::parent_dir(exe).ok()?;
     let parts: Vec<_> = exe.components().map(|c| c.as_os_str()).collect();
     if parts
         .windows(2)
@@ -156,11 +145,8 @@ pub fn blocker(exe: &Path) -> Option<String> {
             "this orbis was built from source; update it with git pull and make build".into(),
         );
     }
-    match create_unique(dir, "orbis-probe") {
-        Ok((probe, _)) => {
-            let _ = fs::remove_file(&probe);
-            None
-        }
+    match stage_file(dir, "orbis-probe") {
+        Ok(_) => None,
         Err(_) => Some(format!(
             "orbis can't write to {} (installed by a package manager or with sudo); update it the same way you installed it",
             dir.display()
@@ -219,24 +205,29 @@ pub fn install(paths: &Paths, release: &Release, exe: &Path, cancel: &Cancel) ->
         }),
     )?;
 
-    let parent = exe.parent().context("orbis has no parent directory")?;
-    let (new, file) = create_unique(parent, "orbis-new")
+    let parent = paths::parent_dir(exe)?;
+    let dir_fd = paths::open_dir(parent)?;
+    let mut tmp = stage_file(parent, "orbis-new")
         .with_context(|| format!("create a file in {}", parent.display()))?;
     let result = (|| -> Result<()> {
-        extract_binary(&tarball, file)?;
-        check_runs(&new, release.version())?;
-        fs::rename(&new, exe).with_context(|| format!("replace {}", exe.display()))
+        extract_binary(&tarball, tmp.as_file_mut())?;
+        // Close the writable handle before executing the staged binary (ETXTBSY).
+        let staged = tmp.into_temp_path();
+        check_runs(&staged, release.version())?;
+        staged
+            .persist(exe)
+            .map_err(|e| e.error)
+            .with_context(|| format!("replace {}", exe.display()))?;
+        paths::sync_dir_fd(&dir_fd, parent)?;
+        Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&new);
-    }
     let _ = fs::remove_file(&tarball);
     let _ = fs::remove_file(&sumfile);
     result
 }
 
 /// Writes the `orbis` file from the release archive into `dest`.
-fn extract_binary(tarball: &Path, mut dest: fs::File) -> Result<()> {
+fn extract_binary(tarball: &Path, dest: &mut fs::File) -> Result<()> {
     use std::io::Write as _;
     let file = fs::File::open(tarball).with_context(|| format!("open {}", tarball.display()))?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
@@ -383,8 +374,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let victim = tmp.path().join("notes.txt");
         fs::write(&victim, "keep").expect("write");
-        let (path, _f) = create_unique(tmp.path(), "orbis-new").expect("create");
-        assert!(fs::symlink_metadata(&path).expect("stat").is_file());
+        let staged = stage_file(tmp.path(), "orbis-new").expect("create");
+        assert!(fs::symlink_metadata(staged.path()).expect("stat").is_file());
         assert_eq!(fs::read_to_string(&victim).expect("read"), "keep");
     }
 
@@ -399,7 +390,13 @@ mod tests {
         latest(&paths, &url, &cancel).expect("first answer");
         fs::write(server.join("latest.json"), "{ truncated").expect("write");
         latest(&paths, &url, &cancel).expect_err("broken answer");
-        assert!(!paths.cache.join("update/latest.etag.new").exists());
+        let left: Vec<_> = fs::read_dir(paths.cache.join("update"))
+            .expect("read")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".latest.etag-"))
+            .collect();
+        assert!(left.is_empty(), "leftover staging etag: {left:?}");
     }
 
     #[test]

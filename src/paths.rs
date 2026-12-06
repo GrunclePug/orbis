@@ -1,6 +1,7 @@
 //! Where orbis keeps its files, following the XDG base directories.
 
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -129,15 +130,133 @@ pub fn home() -> Result<PathBuf> {
         .context("HOME is not set to an absolute path")
 }
 
-/// Writes `data` to `path` through a temporary file and a rename, so a crash
-/// never leaves a half-written file.
-pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+/// The directory holding `path`, turning an empty parent (a bare relative
+/// filename) into `.`.
+pub(crate) fn parent_dir(path: &Path) -> Result<&Path> {
     let dir = path.parent().context("path has no parent directory")?;
+    Ok(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    })
+}
+
+fn process_umask() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("Umask:"))?;
+    let value = line.strip_prefix("Umask:")?.trim();
+    u32::from_str_radix(value, 8).ok()
+}
+
+/// Standard file permissions (`0o666 & !umask`) for newly created files.
+pub(crate) fn default_file_permissions() -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = process_umask().map_or(0o644, |u| 0o666 & !u);
+    std::fs::Permissions::from_mode(mode)
+}
+
+/// Opens a directory so it can be fsynced after an atomic rename. Opening
+/// before publishing surfaces permission errors before mutating the target.
+pub(crate) fn open_dir(dir: &Path) -> Result<std::fs::File> {
+    std::fs::File::open(dir).with_context(|| format!("open {}", dir.display()))
+}
+
+/// Flushes directory entry changes on a previously opened directory handle.
+pub(crate) fn sync_dir_fd(file: &std::fs::File, dir: &Path) -> Result<()> {
+    file.sync_all()
+        .with_context(|| format!("sync {}", dir.display()))
+}
+
+/// Flushes directory entry changes in `dir` to disk.
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    let d = open_dir(dir)?;
+    sync_dir_fd(&d, dir)
+}
+
+/// Creates `dir` and any missing parents, syncing newly created ancestor
+/// entries, and returns an open handle to `dir`.
+pub(crate) fn ensure_dir(dir: &Path) -> Result<std::fs::File> {
+    let mut created = Vec::new();
+    let mut existing = None;
+    for ancestor in dir.ancestors() {
+        let a = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        if a.exists() {
+            existing = Some(a);
+            break;
+        }
+        created.push(a);
+    }
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let name = path.file_name().context("path has no file name")?;
-    let tmp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
-    std::fs::write(&tmp, data).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("rename into {}", path.display()))?;
+    let dir_fd = open_dir(dir)?;
+    if !created.is_empty() {
+        for parent in created.iter().skip(1) {
+            sync_dir(parent)?;
+        }
+        if let Some(base) = existing {
+            sync_dir(base)?;
+        }
+    }
+    Ok(dir_fd)
+}
+
+/// Fsyncs all regular files and directories under `root` (without following
+/// symlinks) so a staged directory tree is durable before renaming it into
+/// place.
+pub(crate) fn sync_tree(root: &Path) -> Result<()> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut i = 0;
+    while i < dirs.len() {
+        let dir = dirs[i].clone();
+        i += 1;
+        for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+            let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+            let ft = entry
+                .file_type()
+                .with_context(|| format!("stat {}", entry.path().display()))?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                dirs.push(path);
+            } else if ft.is_file() {
+                std::fs::File::open(&path)
+                    .and_then(|f| f.sync_all())
+                    .with_context(|| format!("sync {}", path.display()))?;
+            }
+        }
+    }
+    for dir in dirs.into_iter().rev() {
+        sync_dir(&dir)?;
+    }
+    Ok(())
+}
+
+/// Writes `data` to `path` through a unique sibling temporary file, fsyncs it,
+/// renames it into place, and fsyncs the parent directory so a crash never
+/// leaves a half-written file.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let _ = path.file_name().context("path has no file name")?;
+    let dir = parent_dir(path)?;
+    let dir_fd = ensure_dir(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create temp file in {}", dir.display()))?;
+    tmp.write_all(data)
+        .with_context(|| format!("write temp file for {}", path.display()))?;
+    tmp.as_file()
+        .set_permissions(default_file_permissions())
+        .with_context(|| format!("chmod temp file for {}", path.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync temp file for {}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("rename into {}", path.display()))?;
+    sync_dir_fd(&dir_fd, dir)?;
     Ok(())
 }
 
@@ -211,6 +330,40 @@ mod tests {
             newer,
             "left alone"
         );
+    }
+
+    #[test]
+    fn write_atomic_creates_replaces_and_leaves_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("nested/state.toml");
+        write_atomic(&target, b"first").expect("create");
+        assert_eq!(std::fs::read(&target).expect("read"), b"first");
+        let got_mode = std::fs::metadata(&target)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(got_mode, default_file_permissions().mode() & 0o777);
+        write_atomic(&target, b"second").expect("replace");
+        assert_eq!(std::fs::read(&target).expect("read"), b"second");
+        let entries: Vec<_> = std::fs::read_dir(target.parent().expect("parent"))
+            .expect("read_dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(entries, ["state.toml"]);
+        write_atomic(Path::new("/"), b"nope").expect_err("root has no file name");
+
+        // A write+search-only directory fails before publishing the file.
+        let blind = tmp.path().join("blind");
+        std::fs::create_dir(&blind).expect("mkdir");
+        std::fs::set_permissions(&blind, std::fs::Permissions::from_mode(0o300)).expect("chmod");
+        let blind_file = blind.join("out.toml");
+        let res = write_atomic(&blind_file, b"data");
+        std::fs::set_permissions(&blind, std::fs::Permissions::from_mode(0o700)).expect("restore");
+        assert!(res.is_err());
+        assert!(!blind_file.exists(), "must not publish on dir open error");
     }
 
     #[test]
