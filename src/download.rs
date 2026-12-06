@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cancel::{Cancel, Cancelled};
 use crate::metadata::{DownloadHash, Module};
-use crate::paths::slug;
+use crate::paths::{self, slug};
 
 /// The User-Agent sent with every request.
 pub fn user_agent() -> String {
@@ -60,8 +60,8 @@ pub fn fetch(
         bail!("no download URL");
     }
     cancel.check()?;
-    let dir = dest.parent().context("destination has no parent")?;
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let dir = paths::parent_dir(dest)?;
+    let dir_fd = paths::ensure_dir(dir)?;
     let part = dest.with_extension("part");
     let finish = |fetched: Fetched| -> Result<Fetched> {
         match fetched {
@@ -69,8 +69,12 @@ pub fn fetch(
                 let _ = fs::remove_file(&part);
             }
             Fetched::Downloaded => {
+                File::open(&part)
+                    .and_then(|f| f.sync_all())
+                    .with_context(|| format!("sync {}", part.display()))?;
                 fs::rename(&part, dest)
                     .with_context(|| format!("move download to {}", dest.display()))?;
+                paths::sync_dir_fd(&dir_fd, dir)?;
             }
         }
         Ok(fetched)
@@ -164,7 +168,7 @@ fn run_curl(
         cmd.args(["--continue-at", "-"]);
     }
     if let Some(etag) = etag {
-        if etag.is_file() {
+        if etag.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             cmd.arg("--etag-compare").arg(etag);
         }
         cmd.arg("--etag-save").arg(etag);

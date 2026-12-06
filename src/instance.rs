@@ -367,13 +367,14 @@ pub fn create(paths: &Paths, opts: &CreateOptions, progress: CopyProgress) -> Re
     }
     let version = game::detect_version(&opts.source)?;
     let root = paths.instances();
-    fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+    let root_fd = paths::ensure_dir(&root)?;
     let id = unique_id(&root, &slug(&opts.name));
     let dir = root.join(&id);
-    let partial = root.join(format!(".{id}.partial"));
-    if partial.exists() {
-        fs::remove_dir_all(&partial).with_context(|| format!("clear {}", partial.display()))?;
-    }
+    let partial = tempfile::Builder::new()
+        .prefix(&format!(".{id}."))
+        .tempdir_in(&root)
+        .with_context(|| format!("create temp dir in {}", root.display()))?;
+    let partial_dir = partial.path().to_path_buf();
     let base = match opts.mode {
         CopyMode::Link => Some(
             fs::canonicalize(&opts.source)
@@ -381,58 +382,50 @@ pub fn create(paths: &Paths, opts: &CreateOptions, progress: CopyProgress) -> Re
         ),
         CopyMode::Copy => None,
     };
-    let result = (|| -> Result<Instance> {
-        match &base {
-            Some(base) => build_linked(base, &partial.join("game"), opts.with_saves, progress)?,
-            None => {
-                let files = collect(&opts.source, opts)?;
-                copy_tree(&opts.source, &partial.join("game"), &files, progress)?;
-            }
-        }
-        for d in [
-            "Ships/VAB",
-            "Ships/SPH",
-            "Ships/@thumbs/VAB",
-            "Ships/@thumbs/SPH",
-            "saves/scenarios",
-            "saves/training",
-        ] {
-            fs::create_dir_all(partial.join("game").join(d))
-                .with_context(|| format!("create {d}"))?;
-        }
-        crate::flags::link(paths, &partial.join("game"))?;
-        let inst = Instance {
-            id: id.clone(),
-            dir: partial.clone(),
-            config: InstanceConfig {
-                name: opts.name.trim().to_owned(),
-                game_version: version,
-                compat: game::default_compat(version),
-                allow_testing: false,
-                created: paths::now_secs(),
-                source: opts.source.display().to_string(),
-                last_played: None,
-                notes: String::new(),
-                launch: LaunchConfig::default(),
-                base: base.clone(),
-            },
-        };
-        inst.save()?;
-        inst.save_registry(&Registry::default())?;
-        Ok(inst)
-    })();
-    match result {
-        Ok(mut inst) => {
-            fs::rename(&partial, &dir)
-                .with_context(|| format!("move instance into {}", dir.display()))?;
-            inst.dir = dir;
-            Ok(inst)
-        }
-        Err(e) => {
-            let _ = fs::remove_dir_all(&partial);
-            Err(e)
+    match &base {
+        Some(base) => build_linked(base, &partial_dir.join("game"), opts.with_saves, progress)?,
+        None => {
+            let files = collect(&opts.source, opts)?;
+            copy_tree(&opts.source, &partial_dir.join("game"), &files, progress)?;
         }
     }
+    for d in [
+        "Ships/VAB",
+        "Ships/SPH",
+        "Ships/@thumbs/VAB",
+        "Ships/@thumbs/SPH",
+        "saves/scenarios",
+        "saves/training",
+    ] {
+        fs::create_dir_all(partial_dir.join("game").join(d))
+            .with_context(|| format!("create {d}"))?;
+    }
+    crate::flags::link(paths, &partial_dir.join("game"))?;
+    let mut inst = Instance {
+        id,
+        dir: partial_dir,
+        config: InstanceConfig {
+            name: opts.name.trim().to_owned(),
+            game_version: version,
+            compat: game::default_compat(version),
+            allow_testing: false,
+            created: paths::now_secs(),
+            source: opts.source.display().to_string(),
+            last_played: None,
+            notes: String::new(),
+            launch: LaunchConfig::default(),
+            base,
+        },
+    };
+    inst.save()?;
+    inst.save_registry(&Registry::default())?;
+    paths::sync_tree(partial.path())?;
+    fs::rename(partial.path(), &dir)
+        .with_context(|| format!("move instance into {}", dir.display()))?;
+    let _ = partial.keep();
+    paths::sync_dir_fd(&root_fd, &root)?;
+    inst.dir = dir;
+    Ok(inst)
 }
 
 /// Copies an instance: game directory, registry and settings.

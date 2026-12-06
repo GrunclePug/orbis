@@ -18,7 +18,7 @@ use crate::download;
 use crate::install::Source;
 use crate::instance::{self, ModSource};
 use crate::manual::{self, ManualMod};
-use crate::paths::{Paths, slug};
+use crate::paths::{self, Paths, slug};
 
 /// Where unpacked mods live. Kept in the data directory so it shares a
 /// filesystem (and reflinks) with the instances.
@@ -42,25 +42,25 @@ fn manual_key(m: &ManualMod) -> String {
 /// Unpacks an archive into the store (once) and returns the unpacked
 /// folder as an install source.
 pub fn unpack(paths: &Paths, archive: &Path, key: &str) -> Result<Source> {
-    let dest = dir(paths).join(key);
+    let store_dir = dir(paths);
+    let dest = store_dir.join(key);
     if dest.is_dir() {
         return Ok(Source::Dir(dest));
     }
-    let partial = dir(paths).join(format!(".{key}.partial"));
-    if partial.exists() {
-        fs::remove_dir_all(&partial).with_context(|| format!("clear {}", partial.display()))?;
-    }
-    fs::create_dir_all(&partial).with_context(|| format!("create {}", partial.display()))?;
-    if let Err(e) = extract(archive, &partial) {
-        let _ = fs::remove_dir_all(&partial);
-        return Err(e);
-    }
-    match fs::rename(&partial, &dest) {
-        Ok(()) => {}
-        // Another install unpacked it at the same time; use that one.
-        Err(_) if dest.is_dir() => {
-            let _ = fs::remove_dir_all(&partial);
+    let dir_fd = paths::ensure_dir(&store_dir)?;
+    let partial = tempfile::Builder::new()
+        .prefix(&format!(".{key}."))
+        .tempdir_in(&store_dir)
+        .with_context(|| format!("create temp dir in {}", store_dir.display()))?;
+    extract(archive, partial.path())?;
+    paths::sync_tree(partial.path())?;
+    match fs::rename(partial.path(), &dest) {
+        Ok(()) => {
+            let _ = partial.keep();
+            paths::sync_dir_fd(&dir_fd, &store_dir)?;
         }
+        // Another install unpacked it at the same time; use that one.
+        Err(_) if dest.is_dir() => {}
         Err(e) => return Err(e).with_context(|| format!("move into {}", dest.display())),
     }
     Ok(Source::Dir(dest))
@@ -299,14 +299,28 @@ pub fn share_instance(paths: &Paths, inst: &instance::Instance, cancel: &Cancel)
             if !same_content(&target, &original)? {
                 continue;
             }
-            let tmp = target.with_file_name(format!(
-                ".{}.orbis-share",
-                target
-                    .file_name()
-                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-            ));
-            fs::copy(&original, &tmp).with_context(|| format!("copy {}", original.display()))?;
-            fs::rename(&tmp, &target).with_context(|| format!("replace {}", target.display()))?;
+            let dir = paths::parent_dir(&target)?;
+            let dir_fd = paths::open_dir(dir)?;
+            let mut src_file =
+                File::open(&original).with_context(|| format!("open {}", original.display()))?;
+            let perms = src_file
+                .metadata()
+                .with_context(|| format!("stat {}", original.display()))?
+                .permissions();
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)
+                .with_context(|| format!("create temp file in {}", dir.display()))?;
+            io::copy(&mut src_file, tmp.as_file_mut())
+                .with_context(|| format!("copy {}", original.display()))?;
+            tmp.as_file()
+                .set_permissions(perms)
+                .with_context(|| format!("chmod {}", target.display()))?;
+            tmp.as_file()
+                .sync_all()
+                .with_context(|| format!("sync {}", target.display()))?;
+            tmp.persist(&target)
+                .map_err(|e| e.error)
+                .with_context(|| format!("replace {}", target.display()))?;
+            paths::sync_dir_fd(&dir_fd, dir)?;
             out.files += 1;
             out.bytes += fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
         }

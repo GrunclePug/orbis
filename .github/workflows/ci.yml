@@ -15,9 +15,7 @@ jobs:
       - name: System packages
         # lavapipe for the headless GUI tests, bsdtar for .7z/.rar manual mods.
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libarchive-tools
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Lint
-        run: make lint
-      - name: Test
-        run: make test
+      - name: Audit tool
+        run: cargo install --locked cargo-audit
+      - name: CI
+        run: make ci

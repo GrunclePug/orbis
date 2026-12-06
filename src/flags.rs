@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::paths::{Paths, slug};
+use crate::paths::{self, Paths, slug};
 
 /// The GameData folder orbis owns in every instance for the flag library.
 pub const FOLDER: &str = "OrbisFlags";
@@ -77,14 +77,32 @@ pub fn add(paths: &Paths, src: &Path, name: Option<&str>) -> Result<Flag> {
         .unwrap_or_default();
     let name = slug(name.filter(|n| !n.trim().is_empty()).unwrap_or(&stem));
     let dir = dir(paths);
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let dir_fd = paths::ensure_dir(&dir)?;
     let path = dir.join(format!("{name}.png"));
-    if path.exists() {
+    if fs::symlink_metadata(&path).is_ok() {
         bail!("a flag named {name} already exists");
     }
-    let tmp = dir.join(format!(".{name}.png.tmp"));
-    fs::copy(src, &tmp).with_context(|| format!("copy {}", src.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("move into {}", path.display()))?;
+    let mut src_file = File::open(src).with_context(|| format!("open {}", src.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)
+        .with_context(|| format!("create temp file in {}", dir.display()))?;
+    std::io::copy(&mut src_file, tmp.as_file_mut())
+        .with_context(|| format!("copy {}", src.display()))?;
+    tmp.as_file()
+        .set_permissions(paths::default_file_permissions())
+        .with_context(|| format!("chmod {}", path.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync {}", path.display()))?;
+    match tmp.persist_noclobber(&path) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("a flag named {name} already exists");
+        }
+        Err(e) => {
+            return Err(e.error).with_context(|| format!("move into {}", path.display()));
+        }
+    }
+    paths::sync_dir_fd(&dir_fd, &dir)?;
     Ok(Flag {
         name,
         path,
@@ -207,6 +225,25 @@ mod tests {
         remove(&paths, "second").expect("remove");
         assert!(remove(&paths, "second").is_err());
         assert_eq!(list(&paths).expect("list").len(), 1);
+    }
+
+    #[test]
+    fn refuses_dangling_symlink_at_destination() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::new(Some(tmp.path())).expect("paths");
+        let src = tmp.path().join("flag.png");
+        write_png(&src, 4, 2);
+        let lib = dir(&paths);
+        fs::create_dir_all(&lib).expect("mkdir");
+        let occupied = lib.join("flag.png");
+        std::os::unix::fs::symlink(tmp.path().join("missing.png"), &occupied).expect("symlink");
+        assert!(add(&paths, &src, None).is_err());
+        assert!(
+            fs::symlink_metadata(&occupied)
+                .expect("still symlink")
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]
